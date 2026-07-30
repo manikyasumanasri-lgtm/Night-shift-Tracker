@@ -1,0 +1,150 @@
+import sqlite3
+import os
+import hashlib
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../nightshift_health.db")
+
+def get_db_connection():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def hash_password(password):
+    return hashlib.sha256(password.encode('utf-8')).hexdigest()
+
+def init_db():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    # Create users table
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        job_role TEXT,
+        shift_start TEXT DEFAULT '22:00',
+        shift_end TEXT DEFAULT '06:00',
+        timezone TEXT DEFAULT 'UTC'
+    )
+    ''')
+    
+    # Create sleep_logs table
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS sleep_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        duration REAL NOT NULL,
+        rating INTEGER DEFAULT 3,
+        caffeine_logged INTEGER DEFAULT 0,
+        light_exposure TEXT DEFAULT 'medium',
+        FOREIGN KEY(user_id) REFERENCES users(id)
+    )
+    ''')
+    
+    conn.commit()
+    conn.close()
+    print("SQLite database initialized at:", DB_PATH)
+
+# Initialize database immediately upon importing/loading
+init_db()
+
+# User database functions
+def register_user(email, password, job_role="", shift_start="22:00", shift_end="06:00", timezone="UTC"):
+    hashed = hash_password(password)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute('''
+        INSERT INTO users (email, password, job_role, shift_start, shift_end, timezone)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ''', (email, hashed, job_role, shift_start, shift_end, timezone))
+        conn.commit()
+        user_id = cursor.lastrowid
+        conn.close()
+        return {"id": user_id, "email": email, "job_role": job_role, "shift_start": shift_start, "shift_end": shift_end, "timezone": timezone}
+    except sqlite3.IntegrityError:
+        conn.close()
+        return None
+
+def authenticate_user(email, password):
+    hashed = hash_password(password)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM users WHERE email = ? AND password = ?', (email, hashed))
+    user = cursor.fetchone()
+    conn.close()
+    if user:
+        return {
+            "id": user["id"],
+            "email": user["email"],
+            "job_role": user["job_role"],
+            "shift_start": user["shift_start"],
+            "shift_end": user["shift_end"],
+            "timezone": user["timezone"]
+        }
+    return None
+
+def update_user_profile(user_id, job_role, shift_start, shift_end, timezone):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('''
+    UPDATE users
+    SET job_role = ?, shift_start = ?, shift_end = ?, timezone = ?
+    WHERE id = ?
+    ''', (job_role, shift_start, shift_end, timezone, user_id))
+    conn.commit()
+    success = cursor.rowcount > 0
+    conn.close()
+    return success
+
+def get_user_profile(user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT id, email, job_role, shift_start, shift_end, timezone FROM users WHERE id = ?', (user_id,))
+    user = cursor.fetchone()
+    conn.close()
+    if user:
+        return dict(user)
+    return None
+
+# Sleep log database functions
+def add_sleep_log(user_id, start_time, end_time, duration, rating, caffeine_logged, light_exposure):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('''
+    INSERT INTO sleep_logs (user_id, start_time, end_time, duration, rating, caffeine_logged, light_exposure)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (user_id, start_time, end_time, duration, rating, caffeine_logged, light_exposure))
+    conn.commit()
+    log_id = cursor.lastrowid
+    conn.close()
+    return {
+        "id": log_id,
+        "user_id": user_id,
+        "start_time": start_time,
+        "end_time": end_time,
+        "duration": duration,
+        "rating": rating,
+        "caffeine_logged": caffeine_logged,
+        "light_exposure": light_exposure
+    }
+
+def get_sleep_logs(user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM sleep_logs WHERE user_id = ? ORDER BY start_time DESC', (user_id,))
+    rows = cursor.fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+def delete_sleep_log(user_id, log_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM sleep_logs WHERE id = ? AND user_id = ?', (log_id, user_id))
+    conn.commit()
+    success = cursor.rowcount > 0
+    conn.close()
+    return success

@@ -1,0 +1,1 @@
+{"last_check":"2026-06-11T06:06:36Z","pypi_version":"24.0"}

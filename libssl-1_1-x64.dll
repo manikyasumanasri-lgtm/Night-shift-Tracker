@@ -1,0 +1,4 @@
+# Backend Environment Variables
+FIREBASE_CREDENTIALS_PATH=./firebase-service-account.json
+# Replace with actual API keys later
+GEMINI_API_KEY=AIzaSyCazAeEOEMSSoBGKKRRKgPpLMrw1NuZypQ

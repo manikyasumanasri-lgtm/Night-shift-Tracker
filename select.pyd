@@ -1,0 +1,227 @@
+import os
+import sqlite3
+import json
+import uuid
+import sys
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Global Firestore DB Client
+_db_client = None
+
+# Custom local SQLite Firestore Emulator for seamless offline operations
+class MockDocument:
+    def __init__(self, id, data):
+        self.id = id
+        self._data = data
+
+    def to_dict(self):
+        return self._data
+        
+    @property
+    def exists(self):
+        return self._data is not None
+
+class MockQuery:
+    def __init__(self, collection_name, db_conn):
+        self.collection = collection_name
+        self.conn = db_conn
+        self.filters = []
+        self.order_by_field = None
+        self.order_by_direction = 'ASC'
+        self.limit_num = None
+
+    def where(self, field, op, val):
+        self.filters.append((field, op, val))
+        return self
+
+    def order_by(self, field, direction='ASC'):
+        self.order_by_field = field
+        self.order_by_direction = direction
+        return self
+
+    def limit(self, num):
+        self.limit_num = num
+        return self
+
+    def get(self):
+        # Fetch all matching docs from mock database
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT doc_id, data FROM firestore_emulator WHERE collection = ?", (self.collection,))
+        rows = cursor.fetchall()
+        
+        docs = []
+        for row in rows:
+            doc_id = row[0]
+            try:
+                data = json.loads(row[1])
+            except Exception:
+                continue
+                
+            # Apply filters in memory
+            matches = True
+            for field, op, val in self.filters:
+                # Support nested paths if needed, here basic dictionary checks
+                curr_val = data.get(field)
+                if op == '==' and curr_val != val:
+                    matches = False
+                elif op == '>' and not (curr_val is not None and curr_val > val):
+                    matches = False
+                elif op == '<' and not (curr_val is not None and curr_val < val):
+                    matches = False
+                elif op == '>=' and not (curr_val is not None and curr_val >= val):
+                    matches = False
+                elif op == '<=' and not (curr_val is not None and curr_val <= val):
+                    matches = False
+                elif op == 'in' and not (val is not None and curr_val in val):
+                    matches = False
+            
+            if matches:
+                # Add doc id reference to data
+                data["id"] = doc_id
+                docs.append(MockDocument(doc_id, data))
+
+        # Apply order_by
+        if self.order_by_field:
+            docs.sort(
+                key=lambda doc: doc.to_dict().get(self.order_by_field) or "",
+                reverse=(self.order_by_direction.upper() == 'DESC')
+            )
+
+        # Apply limit
+        if self.limit_num:
+            docs = docs[:self.limit_num]
+            
+        return docs
+
+    def stream(self):
+        return self.get()
+
+class MockDocRef:
+    def __init__(self, collection_name, doc_id, db_conn):
+        self.collection = collection_name
+        self.id = doc_id
+        self.conn = db_conn
+
+    def get(self):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT data FROM firestore_emulator WHERE collection = ? AND doc_id = ?", (self.collection, self.id))
+        row = cursor.fetchone()
+        if row:
+            data = json.loads(row[0])
+            data["id"] = self.id
+            return MockDocument(self.id, data)
+        return MockDocument(self.id, None)
+
+    def set(self, data, merge=True):
+        cursor = self.conn.cursor()
+        
+        # Load existing data to merge
+        existing_data = {}
+        if merge:
+            cursor.execute("SELECT data FROM firestore_emulator WHERE collection = ? AND doc_id = ?", (self.collection, self.id))
+            row = cursor.fetchone()
+            if row:
+                existing_data = json.loads(row[0])
+                
+        # Merge data
+        merged = {**existing_data, **data}
+        merged_str = json.dumps(merged)
+        
+        cursor.execute('''
+        INSERT INTO firestore_emulator (collection, doc_id, data)
+        VALUES (?, ?, ?)
+        ON CONFLICT(collection, doc_id) DO UPDATE SET data=excluded.data
+        ''', (self.collection, self.id, merged_str))
+        self.conn.commit()
+
+    def update(self, data):
+        return self.set(data, merge=True)
+
+    def delete(self):
+        cursor = self.conn.cursor()
+        cursor.execute("DELETE FROM firestore_emulator WHERE collection = ? AND doc_id = ?", (self.collection, self.id))
+        self.conn.commit()
+
+class MockCollectionRef:
+    def __init__(self, collection_name, db_conn):
+        self.collection = collection_name
+        self.conn = db_conn
+
+    def document(self, doc_id=None):
+        if not doc_id:
+            doc_id = str(uuid.uuid4())
+        return MockDocRef(self.collection, doc_id, self.conn)
+
+    def where(self, field, op, val):
+        q = MockQuery(self.collection, self.conn)
+        return q.where(field, op, val)
+
+    def order_by(self, field, direction='ASC'):
+        q = MockQuery(self.collection, self.conn)
+        return q.order_by(field, direction)
+
+    def limit(self, num):
+        q = MockQuery(self.collection, self.conn)
+        return q.limit(num)
+
+    def get(self):
+        q = MockQuery(self.collection, self.conn)
+        return q.get()
+
+    def stream(self):
+        q = MockQuery(self.collection, self.conn)
+        return q.stream()
+
+class MockFirestoreClient:
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._init_db()
+
+    def _init_db(self):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS firestore_emulator (
+            collection TEXT NOT NULL,
+            doc_id TEXT NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY (collection, doc_id)
+        )
+        ''')
+        self.conn.commit()
+
+    def collection(self, collection_name):
+        return MockCollectionRef(collection_name, self.conn)
+
+
+def initialize_db():
+    global _db_client
+    
+    # Try importing firebase_admin to check credentials
+    try:
+        import firebase_admin
+        from firebase_admin import credentials, firestore
+        
+        cred_path = os.getenv("FIREBASE_CREDENTIALS_PATH")
+        if cred_path and os.path.exists(cred_path) and not firebase_admin._apps:
+            cred = credentials.Certificate(cred_path)
+            firebase_admin.initialize_app(cred)
+            _db_client = firestore.client()
+            print("Firebase Admin SDK initialized. Firestore client active.")
+            return _db_client
+    except Exception as e:
+        print("INFO: Firebase credentials unavailable or failed to initialize. Falling back to local emulator:", e)
+
+    # Local SQLite Fallback Setup
+    db_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../nightshift_firebase.db")
+    _db_client = MockFirestoreClient(db_file)
+    print("Firestore Emulator active (SQLite storage: nightshift_firebase.db).")
+    return _db_client
+
+def get_db():
+    global _db_client
+    if _db_client is None:
+        _db_client = initialize_db()
+    return _db_client

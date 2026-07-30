@@ -1,0 +1,25 @@
+import os
+import firebase_admin
+from firebase_admin import credentials, firestore, auth
+
+def initialize_firebase():
+    \"\"\"Initializes Firebase Admin SDK.\"\"\"
+    if not firebase_admin._apps:
+        # Note: In a production environment, you should use a service account key file.
+        # For local development without a key file, it might try to use application default credentials.
+        # We'll use a placeholder structure so the user knows where to put it.
+        
+        cred_path = os.getenv("FIREBASE_CREDENTIALS_PATH")
+        
+        if cred_path and os.path.exists(cred_path):
+            cred = credentials.Certificate(cred_path)
+            firebase_admin.initialize_app(cred)
+            print("Firebase Admin SDK initialized with certificate.")
+        else:
+            print("WARNING: FIREBASE_CREDENTIALS_PATH not set or file not found. "
+                  "Firebase will try to use Application Default Credentials.")
+            firebase_admin.initialize_app()
+
+def get_db():
+    \"\"\"Returns the Firestore database client.\"\"\"
+    return firestore.client()

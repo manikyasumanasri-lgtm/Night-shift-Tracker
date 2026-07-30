@@ -1,0 +1,1192 @@
+import os
+import sys
+import hashlib
+import time
+import json
+from datetime import datetime, timedelta
+import httpx
+from fastapi import FastAPI, APIRouter, HTTPException, Header, Request, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from typing import List, Optional
+
+# Add backend/app to sys.path to avoid name collision with app.py
+app_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app")
+if app_dir not in sys.path:
+    sys.path.append(app_dir)
+
+# Import database methods
+from core.database_firebase import (
+    get_db
+)
+
+app = FastAPI(title="Night Shift Worker Health Tracker API", version="2.0.0")
+
+# Setup CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+db = get_db()
+
+# --- PYDANTIC MODEL SCHEMAS ---
+
+class RegisterSchema(BaseModel):
+    email: str
+    password: str
+    job_role: Optional[str] = "Nurse"
+    shift_start: Optional[str] = "22:00"
+    shift_end: Optional[str] = "06:00"
+    timezone: Optional[str] = "UTC"
+
+class LoginSchema(BaseModel):
+    email: str
+    password: str
+
+class ProfileUpdateSchema(BaseModel):
+    job_role: str
+    shift_start: str
+    shift_end: str
+    timezone: str
+
+class SleepLogSchema(BaseModel):
+    start_time: str
+    end_time: str
+    duration: float
+    rating: int = 3
+    caffeine_logged: int = 0
+    light_exposure: str = "medium"
+
+class BuddyNudgeSchema(BaseModel):
+    buddyPairId: str
+    fromUserId: str
+    nudgeType: str
+
+class ToggleAnonymitySchema(BaseModel):
+    buddyPairId: str
+    isAnonymous: bool
+
+class BuddyUnpairSchema(BaseModel):
+    buddyPairId: str
+
+class PlaygroundSchema(BaseModel):
+    sleepHours: float
+    energyLevel: int
+    mood: str
+    waterIntake: float
+    coffees: int
+    hasHeadache: bool
+    doubleShift: bool
+    generateOptions: List[str]
+
+class CheckInSchema(BaseModel):
+    userId: str
+    sleepHours: float
+    sleepQuality: int # 1-5
+    energyLevel: int # 1-10
+    mood: str # happy, neutral, stressed, exhausted
+    mealsEaten: List[str]
+    waterIntakeLiters: float
+    hasHeadache: bool
+    wellnessRating: int # 1-5
+    shiftId: Optional[str] = None
+
+class ShiftSchema(BaseModel):
+    userId: str
+    date: str # YYYY-MM-DD
+    startTime: str # HH:MM
+    endTime: str # HH:MM
+    shiftType: str # night, rotating, on-call
+    role: str
+    notes: Optional[str] = None
+
+class CognitiveLogSchema(BaseModel):
+    userId: str
+    shiftId: str
+    testType: str # reaction, memory, symbol
+    rawScore: float # ms for reaction, digits for memory, % for symbol
+    alertnessScore: int # 0-100
+    baselineComparison: str # higher, stable, lower
+
+class RecoveryLogSchema(BaseModel):
+    userId: str
+    routineType: str # stretch, box-breathing, eye-relax, mindfulness
+    durationMinutes: float
+
+class DriveSafetyCheckSchema(BaseModel):
+    userId: str
+    question1Alertness: int # 1-5
+    question2ShortSleep: bool
+    question3AwakeOver16: bool
+
+class BuddyPairSchema(BaseModel):
+    userId1: str
+    userId2: str
+    sharedGoal: str
+    isAnonymous: bool = False
+
+# --- UTILITIES ---
+
+def parse_time(time_str):
+    return datetime.strptime(time_str, "%H:%M")
+
+def calculate_time_gap(end_time_str, next_start_time_str):
+    # Basic hourly diff for same/next day checks
+    t1 = parse_time(end_time_str)
+    t2 = parse_time(next_start_time_str)
+    if t2 < t1:
+        # Crosses midnight
+        t2 += timedelta(days=1)
+    diff = (t2 - t1).total_seconds() / 3600
+    return diff
+
+def get_current_user_id(authorization: Optional[str] = Header(None)) -> str:
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    parts = authorization.split()
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1]
+    return authorization
+
+# --- ENDPOINTS ---
+
+@app.get("/")
+def read_root():
+    return {"message": "Welcome to the FastAPI Night Shift Worker Health Tracker API!"}
+
+# 1. DAILY HEALTH CHECK-IN
+@app.post("/api/checkin")
+def log_checkin(data: CheckInSchema):
+    db_client = get_db()
+    checkin_id = f"checkin_{int(datetime.utcnow().timestamp())}"
+    
+    doc_data = {
+        "userId": data.userId,
+        "sleepHours": data.sleepHours,
+        "sleepQuality": data.sleepQuality,
+        "energyLevel": data.energyLevel,
+        "mood": data.mood,
+        "mealsEaten": data.mealsEaten,
+        "waterIntakeLiters": data.waterIntakeLiters,
+        "hasHeadache": data.hasHeadache,
+        "wellnessRating": data.wellnessRating,
+        "shiftId": data.shiftId or "",
+        "createdAt": datetime.utcnow().isoformat()
+    }
+    
+    db_client.collection("checkIns").document(checkin_id).set(doc_data)
+    return {"message": "Check-in logged successfully", "id": checkin_id, "data": doc_data}
+
+# 2. SHIFT SCHEDULE MANAGEMENT
+@app.post("/api/shifts")
+def create_shift(data: ShiftSchema):
+    db_client = get_db()
+    shift_id = f"shift_{int(datetime.utcnow().timestamp())}"
+    
+    # Check for gaps < 8 hours from consecutive shifts
+    rest_gap_warning = False
+    existing_shifts = db_client.collection("shifts").where("userId", "==", data.userId).get()
+    
+    for doc in existing_shifts:
+        shift = doc.to_dict()
+        if shift.get("date") == data.date:
+            continue # same day update skip
+        
+        # Simple gap check if date adjacent
+        d1 = datetime.strptime(shift.get("date"), "%Y-%m-%d")
+        d2 = datetime.strptime(data.date, "%Y-%m-%d")
+        
+        if abs((d2 - d1).days) == 1:
+            # Check gap between shifts
+            try:
+                if d2 > d1:
+                    gap = calculate_time_gap(shift.get("endTime"), data.startTime)
+                else:
+                    gap = calculate_time_gap(data.endTime, shift.get("startTime"))
+                
+                if gap < 8:
+                    rest_gap_warning = True
+            except Exception:
+                pass
+
+    doc_data = {
+        "userId": data.userId,
+        "date": data.date,
+        "startTime": data.startTime,
+        "endTime": data.endTime,
+        "shiftType": data.shiftType,
+        "role": data.role,
+        "notes": data.notes or "",
+        "restGapWarning": rest_gap_warning,
+        "createdAt": datetime.utcnow().isoformat()
+    }
+    
+    db_client.collection("shifts").document(shift_id).set(doc_data)
+    return {"message": "Shift logged successfully", "id": shift_id, "data": doc_data}
+
+@app.get("/api/shifts/{userId}")
+def get_user_shifts(userId: str):
+    db_client = get_db()
+    shifts_ref = db_client.collection("shifts").where("userId", "==", userId).get()
+    shifts = [doc.to_dict() for doc in shifts_ref]
+    return sorted(shifts, key=lambda s: s.get("date", ""))
+
+# 3. FATIGUE RISK ASSESSMENT
+@app.post("/api/fatigue/assess")
+def assess_fatigue(body: dict):
+    userId = body.get("userId")
+    if not userId:
+        raise HTTPException(status_code=400, detail="userId is required")
+        
+    db_client = get_db()
+    
+    # 1. Fetch recent shifts
+    shifts_ref = db_client.collection("shifts").where("userId", "==", userId).limit(5).get()
+    shifts = [doc.to_dict() for doc in shifts_ref]
+    
+    # 2. Fetch last 3 days checkins
+    checkins_ref = db_client.collection("checkIns").where("userId", "==", userId).limit(3).get()
+    checkins = [doc.to_dict() for doc in checkins_ref]
+    
+    # Calculate rule engine fatigue score
+    risk_score = 1.0
+    trigger_factors = []
+    
+    # Factor A: Consecutive shifts worked
+    if len(shifts) >= 3:
+        risk_score += 2.5
+        trigger_factors.append("Multiple consecutive shifts scheduled")
+    
+    # Factor B: Average sleep
+    if len(checkins) > 0:
+        total_sleep = sum([c.get("sleepHours", 0) for c in checkins])
+        avg_sleep = total_sleep / len(checkins)
+        if avg_sleep < 5.0:
+            risk_score += 4.5
+            trigger_factors.append(f"Severe sleep debt (Avg: {round(avg_sleep,1)}h)")
+        elif avg_sleep < 6.5:
+            risk_score += 2.5
+            trigger_factors.append(f"Mild sleep debt (Avg: {round(avg_sleep,1)}h)")
+            
+        # Factor C: Mood & energy trends
+        exhausted_count = sum([1 for c in checkins if c.get("mood") in ["exhausted", "stressed"]])
+        if exhausted_count >= 2:
+            risk_score += 1.5
+            trigger_factors.append("Mood trend indicates constant burnout/stress")
+            
+        # Factor D: Headaches
+        headache_count = sum([1 for c in checkins if c.get("hasHeadache")])
+        if headache_count >= 2:
+            risk_score += 1.5
+            trigger_factors.append("Frequent fatigue-induced headaches logged")
+    else:
+        # No metrics logged
+        risk_score += 1.0
+        trigger_factors.append("No check-in metrics logged in last 3 days")
+        
+    risk_score = min(10.0, round(risk_score, 1))
+    
+    # Determine risk Level
+    if risk_score >= 8.0:
+        risk_level = "Critical"
+    elif risk_score >= 6.0:
+        risk_level = "High"
+    elif risk_score >= 3.5:
+        risk_level = "Moderate"
+    else:
+        risk_level = "Low"
+        
+    doc_id = f"fatigue_{int(datetime.utcnow().timestamp())}"
+    doc_data = {
+        "userId": userId,
+        "riskScore": risk_score,
+        "riskLevel": risk_level,
+        "triggerFactors": trigger_factors,
+        "createdAt": datetime.utcnow().isoformat()
+    }
+    db_client.collection("fatigueScores").document(doc_id).set(doc_data)
+    
+    return doc_data
+
+# 4. HEALTH TREND ANALYSIS
+@app.get("/api/trends/{userId}")
+def get_health_trends(userId: str):
+    db_client = get_db()
+    checkins_ref = db_client.collection("checkIns").where("userId", "==", userId).limit(30).get()
+    checkins = [doc.to_dict() for doc in checkins_ref]
+    checkins = sorted(checkins, key=lambda c: c.get("createdAt", ""))
+    
+    sleep_trend = []
+    energy_trend = []
+    mood_trend = []
+    water_trend = []
+    headache_count = 0
+    heatmap = {}
+    
+    # Mood scoring converter
+    mood_weights = {"happy": 4, "neutral": 3, "stressed": 2, "exhausted": 1}
+
+    for c in checkins:
+        date_str = c.get("createdAt", "").split("T")[0]
+        sleep_trend.append({"date": date_str, "value": c.get("sleepHours", 0)})
+        energy_trend.append({"date": date_str, "value": c.get("energyLevel", 0)})
+        
+        m_val = mood_weights.get(c.get("mood", "neutral"), 3)
+        mood_trend.append({"date": date_str, "value": m_val})
+        water_trend.append({"date": date_str, "value": c.get("waterIntakeLiters", 0)})
+        
+        if c.get("hasHeadache"):
+            headache_count += 1
+            
+        heatmap[date_str] = c.get("wellnessRating", 3)
+        
+    return {
+        "sleep": sleep_trend,
+        "energy": energy_trend,
+        "mood": mood_trend,
+        "water": water_trend,
+        "weeklyHeadachesCount": headache_count,
+        "wellnessHeatmap": heatmap
+    }
+
+# 5. PERSONALIZED WELLNESS RECOMMENDATIONS (Claude/Gemini integration)
+@app.post("/api/recommendations/generate")
+async def generate_recommendations(body: dict):
+    userId = body.get("userId")
+    if not userId:
+        raise HTTPException(status_code=400, detail="userId is required")
+        
+    db_client = get_db()
+    
+    # Retrieve user trends & recent fatigue
+    checkins_ref = db_client.collection("checkIns").where("userId", "==", userId).limit(7).get()
+    checkins = [doc.to_dict() for doc in checkins_ref]
+    
+    fatigue_ref = db_client.collection("fatigueScores").where("userId", "==", userId).order_by("createdAt", "DESC").limit(1).get()
+    fatigue = fatigue_ref[0].to_dict() if fatigue_ref else {"riskScore": 5.0, "riskLevel": "Moderate"}
+    
+    risk_score = fatigue.get("riskScore", 5.0)
+    
+    # Construct prompt contents
+    sleep_hist = [c.get("sleepHours", 0) for c in checkins]
+    water_hist = [c.get("waterIntakeLiters", 0) for c in checkins]
+    
+    prompt = f"""
+    Analyze the night shift worker's last 7 days metrics:
+    - Sleep logs: {sleep_hist}
+    - Water intake: {water_hist}
+    - Current Fatigue Score: {risk_score}/10.
+
+    Return 3 highly specific, actionable wellness recommendations for this worker. Format the response strictly as a JSON list of strings.
+    """
+    
+    recs = [
+        f"Based on your fatigue rating of {risk_score}/10, take a 20-minute power nap before driving.",
+        "Maintain water intake at 2.5L target to flush fatigue toxins.",
+        "Block bright morning light during your commute to protect melatonin levels."
+    ]
+    
+    # Attempt to hit Gemini API if key is present
+    api_key = os.getenv("GEMINI_API_KEY")
+    if api_key and api_key != "YOUR_GEMINI_KEY":
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}]
+            }
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(url, json=payload, timeout=8.0)
+                if resp.status_code == 200:
+                    res_json = resp.json()
+                    raw_text = res_json["candidates"][0]["content"]["parts"][0]["text"]
+                    # Clean markdown tags
+                    clean_text = raw_text.replace("```json", "").replace("```", "").strip()
+                    parsed = json.loads(clean_text)
+                    if isinstance(parsed, list) and len(parsed) >= 2:
+                        recs = parsed[:3]
+        except Exception as e:
+            print("INFO: AI recommendation generate failed, using static fallback:", e)
+
+    # Save to database
+    rec_id = f"rec_{int(datetime.utcnow().timestamp())}"
+    doc_data = {
+        "userId": userId,
+        "recommendations": recs,
+        "read": False,
+        "createdAt": datetime.utcnow().isoformat()
+    }
+    db_client.collection("recommendations").document(rec_id).set(doc_data)
+    
+    return doc_data
+
+@app.post("/api/recommendations/playground")
+async def generate_playground_recommendation(data: PlaygroundSchema):
+    # Rule-based fallback generation logic
+    risk_score = 10.0 - (data.sleepHours * 1.2)
+    if data.doubleShift:
+        risk_score += 2.0
+    if data.hasHeadache:
+        risk_score += 1.5
+    if data.coffees > 4:
+        risk_score += 1.0
+        
+    risk_score = min(10.0, max(1.0, round(risk_score, 1)))
+    
+    if risk_score >= 8.0:
+        level = "Critical"
+    elif risk_score >= 6.0:
+        level = "High"
+    elif risk_score >= 3.5:
+        level = "Moderate"
+    else:
+        level = "Low"
+        
+    # Build text response based on selected options
+    sections = []
+    
+    if "fatigue" in data.generateOptions:
+        sections.append(f"### Fatigue Risk Assessment\n- Current Risk Level: **{level}** (Score: {risk_score}/10)\n- Sleep debt is the primary driver. Ensure you take a break before driving.")
+        
+    if "tips" in data.generateOptions:
+        tips = []
+        if data.sleepHours < 5:
+            tips.append("Prioritize a 20-minute power nap immediately before commuting or during your break.")
+        if data.hasHeadache:
+            tips.append("A headache is a classic sign of dehydration or sleep deprivation. Dim screen brightness and avoid screen glare.")
+        if data.coffees > 4:
+            tips.append("High caffeine intake (>4 cups) causes late-shift crash and sleep fragmentation. Switch to water or herbal tea.")
+        else:
+            tips.append("Maintain light activity during shift lulls to naturally stimulate heart rate.")
+        sections.append("### Personalized Health Tips\n" + "\n".join([f"- {t}" for t in tips]))
+        
+    if "meals" in data.generateOptions:
+        meals = []
+        if data.coffees > 3:
+            meals.append("Avoid heavy meals. Opt for gut-friendly, low-sugar options like almonds, seeds, and avocado to stabilize energy.")
+        else:
+            meals.append("Eat a protein-rich meal (e.g. grilled chicken or tofu with vegetables) during your mid-shift break.")
+        sections.append("### Shift Meal Plan\n" + "\n".join([f"- {m}" for m in meals]))
+        
+    if "sleep" in data.generateOptions:
+        sleep_adv = []
+        if data.sleepHours < 6:
+            sleep_adv.append("Block out all morning sunlight on your commute home using polarized sunglasses to protect melatonin production.")
+            sleep_adv.append("Keep your bedroom temperature cool (around 18-20°C / 65-68°F) for deep recovery sleep.")
+        else:
+            sleep_adv.append("Maintain a consistent sleep window even on rotating off-days.")
+        sections.append("### Sleep Optimization Advice\n" + "\n".join([f"- {s}" for s in sleep_adv]))
+        
+    if "hydration" in data.generateOptions:
+        hyd = []
+        if data.waterIntake < 2.0:
+            hyd.append(f"Your logged water is {data.waterIntake}L, which is low. Aim to consume an extra 500ml of water over the next 2 hours.")
+        else:
+            hyd.append("Excellent hydration level. Continue sipping water rather than chugging all at once.")
+        sections.append("### Hydration Plan\n" + "\n".join([f"- {h}" for h in hyd]))
+        
+    advice_text = "\n\n".join(sections)
+    
+    # Try calling Gemini if key is set
+    api_key = os.getenv("GEMINI_API_KEY")
+    if api_key and api_key != "YOUR_GEMINI_KEY":
+        try:
+            prompt = f"""
+            Analyze the following shift worker parameters:
+            - Sleep Hours: {data.sleepHours}h
+            - Energy Level: {data.energyLevel}/10
+            - Mood: {data.mood}
+            - Water Intake: {data.waterIntake}L
+            - Coffees: {data.coffees}
+            - Headache: {'Yes' if data.hasHeadache else 'No'}
+            - Double Shift worked: {'Yes' if data.doubleShift else 'No'}
+
+            Generate a response that includes these sections: {', '.join(data.generateOptions)}.
+            Give specific, realistic advice for night shift personnel.
+            Return plain text, using Markdown headings (e.g. ### Tips) and bullet points. Keep it clear and action-oriented.
+            """
+            
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}]
+            }
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(url, json=payload, timeout=10.0)
+                if resp.status_code == 200:
+                    res_json = resp.json()
+                    advice_text = res_json["candidates"][0]["content"]["parts"][0]["text"]
+        except Exception as e:
+            print("INFO: Gemini playground generation failed, using rule-based fallback:", e)
+
+    return {
+        "riskScore": risk_score,
+        "riskLevel": level,
+        "advice": advice_text
+    }
+
+@app.post("/api/recommendations/analyze-text")
+async def analyze_text_log_endpoint(data: AnalyzeTextSchema):
+    text_log = data.text_log.strip()
+    if not text_log:
+        raise HTTPException(status_code=400, detail="text_log is required")
+
+    # Initialize variables for rule-based fallback parsing
+    sleep_hours = 7.0
+    coffees = 1
+    has_headache = False
+    is_exhausted = False
+    double_shift = False
+    water_liters = 1.0
+
+    # Basic regex / keyword extraction
+    import re
+    text_lower = text_log.lower()
+
+    # Sleep hours estimation
+    sleep_matches = re.findall(r"(\b\d+(\.\d+)?)\s*(h|hr|hour)s?\s*(of\s*)?sleep", text_lower)
+    if sleep_matches:
+        try:
+            sleep_hours = float(sleep_matches[0][0])
+        except Exception:
+            pass
+    else:
+        # Fallback to look for just "slept for X" or similar
+        slept_matches = re.findall(r"slept\s*(for\s*)?(\b\d+(\.\d+)?)", text_lower)
+        if slept_matches:
+            try:
+                sleep_hours = float(slept_matches[0][1])
+            except Exception:
+                pass
+        else:
+            # Let's check for any solitary number or "X hours"
+            hours_matches = re.findall(r"(\b\d+(\.\d+)?)\s*(h|hr|hour)s?", text_lower)
+            if hours_matches:
+                try:
+                    sleep_hours = float(hours_matches[0][0])
+                except Exception:
+                    pass
+
+    # Coffee count estimation
+    coffee_matches = re.findall(r"(\b\d+)\s*(cup|mug|can|shot)?s?\s*(of\s*)?(coffee|caffeine|espresso|latte|energy drink)", text_lower)
+    if coffee_matches:
+        try:
+            coffees = int(coffee_matches[0][0])
+        except Exception:
+            pass
+    elif "coffee" in text_lower or "caffeine" in text_lower or "espresso" in text_lower:
+        # Count mentions of coffee
+        coffees = max(1, text_lower.count("coffee") + text_lower.count("caffeine") + text_lower.count("espresso"))
+
+    # Headache check
+    if any(k in text_lower for k in ["headache", "migraine", "head pain", "head aches"]):
+        has_headache = True
+
+    # Fatigue / exhaustion check
+    if any(k in text_lower for k in ["exhausted", "tired", "fatigue", "burnt out", "sleepy", "drowsy", "stressed"]):
+        is_exhausted = True
+
+    # Double shift check
+    if any(k in text_lower for k in ["double shift", "extra shift", "long shift", "12 hours", "12-hour", "16 hours", "16-hour"]):
+        double_shift = True
+
+    # Water check
+    water_matches = re.findall(r"(\b\d+(\.\d+)?)\s*(l|liter|litre|glass)s?\s*(of\s*)?water", text_lower)
+    if water_matches:
+        try:
+            water_liters = float(water_matches[0][0])
+        except Exception:
+            pass
+    elif "water" in text_lower:
+        water_liters = 1.5
+
+    # Determine fallback sleep rating and analysis
+    if sleep_hours < 5:
+        sleep_rating = "Critical"
+        sleep_analysis = f"Severe sleep debt detected ({sleep_hours}h sleep). Night shift cycles require adequate restorative sleep. Rest before any critical task or driving."
+        sleep_tips = [
+            "Prioritize a 20-minute power nap before driving or starting work.",
+            "Complete cognitive check-ins frequently during shift lulls.",
+            "Use dark blackout curtains and white noise to extend your next sleep block."
+        ]
+    elif sleep_hours < 6.5:
+        sleep_rating = "Poor"
+        sleep_analysis = f"Mild sleep debt detected ({sleep_hours}h sleep). Continuous short sleep duration results in micro-sleeps and reduced alertness during night shifts."
+        sleep_tips = [
+            "Optimize circadian alignment by sticking to a regular sleep window.",
+            "Block bright morning light on your commute back using polarized sunglasses.",
+            "Avoid intense workouts immediately before trying to sleep."
+        ]
+    elif sleep_hours < 8.0:
+        sleep_rating = "Fair"
+        sleep_analysis = f"Moderate sleep window ({sleep_hours}h sleep). Adequate, but could be optimized to support full circadian restoration and physical recovery."
+        sleep_tips = [
+            "Aim to get an extra 30-60 minutes in your next recovery block.",
+            "Keep bedroom temperature cool (around 18-20°C / 65-68°F) for deep sleep recovery.",
+            "Maintain consistent sleep times, even on your off-days."
+        ]
+    else:
+        sleep_rating = "Good"
+        sleep_analysis = f"Excellent sleep recovery logged ({sleep_hours}h sleep). This provides a solid circadian base, stabilizing mood and cognitive performance."
+        sleep_tips = [
+            "Continue protecting your sleep environment from light and noise disruptions.",
+            "Use a light box or bright light exposure in the first half of your shift to maintain alertness."
+        ]
+
+    # Pre-shift meal recommendation
+    if is_exhausted or has_headache:
+        pre_shift = "Pre-Shift Meal: Magnesium-rich and energy-stabilizing food. Lean turkey breast or wild salmon with spinach, brown rice, and pumpkin seeds to help ease muscle/head tension and maintain stable insulin levels."
+    else:
+        pre_shift = "Pre-Shift Meal: Complex carbohydrates paired with lean proteins. A grilled chicken breast or baked tofu bowl with quinoa, avocado, and steamed broccoli to provide a slow release of energy."
+
+    # Mid-shift snack recommendation
+    if coffees > 3 or double_shift:
+        mid_shift = "Mid-Shift Fuel: Keep it light and avoid glycemic spikes. Handful of walnuts, raw almonds, mixed berries, and unsweetened Greek yogurt. Avoid heavy carb-loaded meals that trigger mid-shift grogginess."
+    else:
+        mid_shift = "Mid-Shift Fuel: Brain-boosting low-sugar snack. Celery sticks with peanut butter, or carrot sticks with hummus. This maintains cognitive focus without overloading the gut."
+
+    # Post-shift recovery meal recommendation
+    post_shift = "Post-Shift Recovery: Tryptophan-rich food to naturally support melatonin synthesis. A bowl of warm oatmeal with banana slices, chia seeds, and chopped walnuts, or a chamomile tea with a slice of whole-grain toast."
+
+    # Caffeine guidelines
+    if coffees > 3:
+        caffeine_guide = "Caffeine Cutoff: Immediate cessation suggested. High caffeine intake causes sleep fragmentation. Limit further consumption. Cutoff is 4 hours before bedtime."
+    else:
+        caffeine_guide = "Caffeine Cutoff: Standard cutoff window applies. Avoid coffee and other stimulants starting at least 4 hours before your target sleep time."
+
+    # Hydration
+    if has_headache or water_liters < 2.0:
+        hydration = f"Hydration Plan: Increase water intake. You logged only {water_liters}L of water. Dehydration causes fatigue-induced headaches. Aim for 2.5L target, sipping continuously."
+    else:
+        hydration = "Hydration Plan: Excellent progress. Keep sipping water regularly. Avoid sugary drinks and energy drinks that cause crashes."
+
+    fallback_data = {
+        "sleep_health": {
+            "rating": sleep_rating,
+            "duration": f"{sleep_hours} hours" if sleep_hours else "Unknown",
+            "analysis": sleep_analysis,
+            "tips": sleep_tips
+        },
+        "nutrition_plan": {
+            "pre_shift_meal": pre_shift,
+            "mid_shift_snack": mid_shift,
+            "post_shift_meal": post_shift,
+            "caffeine_cutoff": caffeine_guide,
+            "hydration_advice": hydration
+        }
+    }
+
+    # API response
+    result_data = fallback_data
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if api_key and api_key != "YOUR_GEMINI_KEY":
+        try:
+            prompt = f"""
+            You are an expert AI health and nutrition assistant specializing in night shift worker wellness.
+            Analyze the following shift worker text log/diary entry:
+            "{text_log}"
+
+            Based on the log, evaluate their Sleep Health and provide a Food & Nutrition recommendation.
+            
+            You MUST return the output strictly as a valid JSON object matching this schema:
+            {{
+              "sleep_health": {{
+                "rating": "Excellent" or "Good" or "Fair" or "Poor" or "Critical",
+                "duration": "Estimated sleep duration (e.g. '4.5 hours' or 'Unknown')",
+                "analysis": "A detailed evaluation of their sleep health based on the text log, explaining risks of fatigue or circadian rhythm disruption.",
+                "tips": [
+                  "Actionable tip 1 for sleep/fatigue management",
+                  "Actionable tip 2 for sleep/fatigue management"
+                ]
+              }},
+              "nutrition_plan": {{
+                "pre_shift_meal": "Detailed recommendation of what food/meal to take before the shift starts",
+                "mid_shift_snack": "Detailed recommendation of what food/snack to take during the shift (mid-shift)",
+                "post_shift_meal": "Detailed recommendation of what recovery food to take post-shift to promote sleep",
+                "caffeine_cutoff": "Caffeine cutoff advice (e.g. when to stop drinking coffee relative to sleep)",
+                "hydration_advice": "Hydration recommendations based on their log"
+              }}
+            }}
+            
+            Do not add any markdown formatting (like ```json) or explanation outside the JSON object. Return only the raw JSON.
+            """
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+            payload = {"contents": [{"parts": [{"text": prompt}]}]}
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(url, json=payload, timeout=12.0)
+                if resp.status_code == 200:
+                    res_json = resp.json()
+                    raw_text = res_json["candidates"][0]["content"]["parts"][0]["text"]
+                    clean_text = raw_text.replace("```json", "").replace("```", "").strip()
+                    parsed = json.loads(clean_text)
+                    if "sleep_health" in parsed and "nutrition_plan" in parsed:
+                        result_data = parsed
+        except Exception as e:
+            print("INFO: Gemini text analysis failed, using rule-based fallback:", e)
+
+    return result_data
+
+# 6. COGNITIVE LOAD MONITOR
+@app.post("/api/cognitive/submit")
+def submit_cognitive_test(data: CognitiveLogSchema):
+    db_client = get_db()
+    test_id = f"cog_{int(datetime.utcnow().timestamp())}"
+    
+    doc_data = {
+        "userId": data.userId,
+        "shiftId": data.shiftId,
+        "testType": data.testType,
+        "rawScore": data.rawScore,
+        "alertnessScore": data.alertnessScore,
+        "baselineComparison": data.baselineComparison,
+        "timestamp": datetime.utcnow().isoformat()
+    }
+    db_client.collection("cognitiveTests").document(test_id).set(doc_data)
+    return {"message": "Test results submitted successfully", "id": test_id}
+
+@app.get("/api/cognitive/score/{userId}")
+def get_cognitive_history(userId: str):
+    db_client = get_db()
+    tests_ref = db_client.collection("cognitiveTests").where("userId", "==", userId).limit(20).get()
+    tests = [doc.to_dict() for doc in tests_ref]
+    
+    if len(tests) == 0:
+        return {"baseline": 80, "history": []}
+        
+    avg_score = sum([t.get("alertnessScore", 80) for t in tests]) / len(tests)
+    sorted_history = sorted(tests, key=lambda t: t.get("timestamp", ""))
+    
+    return {
+        "baseline": round(avg_score, 1),
+        "history": sorted_history
+    }
+
+# 7. SHIFT-AWARE NUTRITION PLANNER
+@app.get("/api/nutrition/plan/{userId}")
+def get_nutrition_plan(userId: str):
+    db_client = get_db()
+    
+    # Retrieve latest shift profile
+    shifts_ref = db_client.collection("shifts").where("userId", "==", userId).order_by("createdAt", "DESC").limit(1).get()
+    
+    if not shifts_ref:
+        # Generic plan fallback
+        return {
+            "shift_found": False,
+            "pre_shift_meal": "Eat a protein-rich meal (chicken/eggs, complex carbs) 2 hours before starting.",
+            "mid_shift_snack": "Light, gut-friendly snack (Greek yogurt, almonds) at 2:00 AM.",
+            "post_shift_meal": "Sleep-promoting recovery snack (bananas, oatmeal) within 1 hour of end.",
+            "caffeine_cutoff": "Stop caffeine 4 hours before bedtime."
+        }
+        
+    shift = shifts_ref[0].to_dict()
+    start_time = shift.get("startTime", "22:00")
+    end_time = shift.get("endTime", "06:00")
+    
+    # Calculate intervals
+    try:
+        t_start = datetime.strptime(start_time, "%H:%M")
+        t_end = datetime.strptime(end_time, "%H:%M")
+        if t_end < t_start:
+            t_end += timedelta(days=1)
+            
+        shift_duration_hours = (t_end - t_start).total_seconds() / 3600
+        mid_point_delta = shift_duration_hours / 2
+        
+        pre_meal_time = (t_start - timedelta(hours=2)).strftime("%I:%M %p")
+        mid_snack_time = (t_start + timedelta(hours=mid_point_delta)).strftime("%I:%M %p")
+        post_meal_time = (t_end + timedelta(minutes=45)).strftime("%I:%M %p")
+        caffeine_cutoff = (t_end - timedelta(hours=4)).strftime("%I:%M %p")
+    except Exception:
+        pre_meal_time = "2 hours pre-shift"
+        mid_snack_time = "Mid-shift trough"
+        post_meal_time = "45 mins post-shift"
+        caffeine_cutoff = "4 hours prior to sleep"
+
+    return {
+        "shift_found": True,
+        "date": shift.get("date"),
+        "shiftHours": f"{start_time} - {end_time}",
+        "pre_shift_meal": f"Pre-Shift Meal ({pre_meal_time}): High-protein & complex carbs (e.g. turkey, brown rice, broccoli) to boost energy stability.",
+        "mid_shift_snack": f"Mid-Shift Fuel ({mid_snack_time}): Gut-friendly, low-sugar snack (e.g. nuts, berries, hummus) to support cognitive focus.",
+        "post_shift_meal": f"Post-Shift Recovery ({post_meal_time}): Tryptophan-rich food (e.g. oatmeal, walnuts) to facilitate melatonin synthesis.",
+        "caffeine_cutoff": f"Caffeine Cutoff ({caffeine_cutoff}): Limit caffeine past this window to avoid sleep fragmentation."
+    }
+
+# 8. MICRO-RECOVERY ROUTINE ENGINE
+@app.post("/api/recovery/log")
+def log_recovery_session(data: RecoveryLogSchema):
+    db_client = get_db()
+    log_id = f"rec_log_{int(datetime.utcnow().timestamp())}"
+    doc_data = {
+        "userId": data.userId,
+        "routineType": data.routineType,
+        "durationMinutes": data.durationMinutes,
+        "timestamp": datetime.utcnow().isoformat()
+    }
+    db_client.collection("recoveryLogs").document(log_id).set(doc_data)
+    return {"message": "Recovery logged successfully", "id": log_id}
+
+# 9. POST-SHIFT DRIVE SAFETY CHECK
+@app.post("/api/drive-safety/check")
+def log_drive_safety(data: DriveSafetyCheckSchema):
+    db_client = get_db()
+    check_id = f"drive_{int(datetime.utcnow().timestamp())}"
+    
+    # Evaluate score: 1 point for Alertness level (<=2), 1 for short sleep, 1 for awake over 16h
+    alertness_score = 100
+    is_unsafe = False
+    
+    if data.question1Alertness <= 2:
+        alertness_score -= 35
+    if data.question2ShortSleep:
+        alertness_score -= 35
+    if data.question3AwakeOver16:
+        alertness_score -= 30
+        
+    if alertness_score < 60:
+        is_unsafe = True
+
+    doc_data = {
+        "userId": data.userId,
+        "alertnessScore": alertness_score,
+        "isUnsafe": is_unsafe,
+        "createdAt": datetime.utcnow().isoformat()
+    }
+    db_client.collection("driveSafetyChecks").document(check_id).set(doc_data)
+    
+    return {
+        "id": check_id,
+        "alertnessScore": alertness_score,
+        "isUnsafe": is_unsafe,
+        "message": "Drive safety check submitted successfully."
+    }
+
+# 10. SHIFT BUDDY SYSTEM
+@app.post("/api/buddy/pair")
+def pair_shift_buddy(data: BuddyPairSchema):
+    db_client = get_db()
+    
+    # Check if buddy exists (as ID or email)
+    buddy_id = data.userId2
+    buddy_ref = db_client.collection("users").document(buddy_id).get()
+    if not buddy_ref.exists:
+        # Check if email instead
+        email_query = db_client.collection("users").where("email", "==", buddy_id).get()
+        if email_query:
+            buddy_id = email_query[0].to_dict().get("id")
+        else:
+            raise HTTPException(status_code=404, detail="Buddy user not found. Please verify their ID or Email.")
+            
+    # Check if already paired
+    existing1 = db_client.collection("buddyPairs").where("userId1", "==", data.userId1).get()
+    existing2 = db_client.collection("buddyPairs").where("userId2", "==", data.userId1).get()
+    if existing1 or existing2:
+        raise HTTPException(status_code=400, detail="You are already paired with a buddy.")
+
+    existing3 = db_client.collection("buddyPairs").where("userId1", "==", buddy_id).get()
+    existing4 = db_client.collection("buddyPairs").where("userId2", "==", buddy_id).get()
+    if existing3 or existing4:
+        raise HTTPException(status_code=400, detail="That user is already paired with another buddy.")
+        
+    pair_id = f"buddy_{int(datetime.utcnow().timestamp())}"
+    doc_data = {
+        "buddyPairId": pair_id,
+        "userId1": data.userId1,
+        "userId2": buddy_id,
+        "sharedGoal": data.sharedGoal,
+        "streakCount": 3,  # Mock initial streak for visual delight
+        "isAnonymous": data.isAnonymous,
+        "createdAt": datetime.utcnow().isoformat()
+    }
+    db_client.collection("buddyPairs").document(pair_id).set(doc_data)
+    return {"message": "Shift buddy pair established!", "id": pair_id, "data": doc_data}
+
+@app.get("/api/buddy/status/{userId}")
+def get_buddy_status(userId: str):
+    db_client = get_db()
+    pairs = db_client.collection("buddyPairs").where("userId1", "==", userId).get()
+    if not pairs:
+        pairs = db_client.collection("buddyPairs").where("userId2", "==", userId).get()
+        
+    if not pairs:
+        return {"paired": False}
+        
+    pair = pairs[0].to_dict()
+    buddy_id = pair["userId2"] if pair["userId1"] == userId else pair["userId1"]
+    
+    buddy_ref = db_client.collection("users").document(buddy_id).get()
+    buddy_name = "Buddy"
+    buddy_role = "Shift Worker"
+    buddy_anon = pair.get("isAnonymous", False)
+    
+    if buddy_ref.exists:
+        b_data = buddy_ref.to_dict()
+        buddy_role = b_data.get("job_role", "Shift Worker")
+        if not buddy_anon:
+            buddy_name = b_data.get("email", "buddy").split("@")[0]
+        else:
+            buddy_name = "Anonymous Buddy"
+            
+    # Check check-ins for today
+    today_str = datetime.utcnow().strftime("%Y-%m-%d")
+    
+    user_checked_in = False
+    user_checkins = db_client.collection("checkIns").where("userId", "==", userId).get()
+    for c in user_checkins:
+        c_data = c.to_dict()
+        if c_data.get("createdAt", "").startswith(today_str):
+            user_checked_in = True
+            break
+            
+    buddy_checked_in = False
+    buddy_checkins = db_client.collection("checkIns").where("userId", "==", buddy_id).get()
+    for c in buddy_checkins:
+        c_data = c.to_dict()
+        if c_data.get("createdAt", "").startswith(today_str):
+            buddy_checked_in = True
+            break
+            
+    # Retrieve today's nudges
+    nudges_ref = db_client.collection("buddyNudges").where("buddyPairId", "==", pair["buddyPairId"]).get()
+    nudges = []
+    for n in nudges_ref:
+        n_data = n.to_dict()
+        if n_data.get("timestamp", "").startswith(today_str) and n_data.get("toUserId") == userId:
+            nudges.append(n_data.get("nudgeType", "Stay alert!"))
+            
+    return {
+        "paired": True,
+        "buddyPairId": pair["buddyPairId"],
+        "buddyName": f"{buddy_name} ({buddy_role})",
+        "buddyCompletedCheckin": buddy_checked_in,
+        "userCompletedCheckin": user_checked_in,
+        "streakCount": pair.get("streakCount", 0),
+        "sharedGoal": pair.get("sharedGoal", "Support each other"),
+        "isAnonymous": buddy_anon,
+        "nudgesReceived": nudges
+    }
+
+@app.post("/api/buddy/nudge")
+def send_buddy_nudge(data: BuddyNudgeSchema):
+    db_client = get_db()
+    pair_ref = db_client.collection("buddyPairs").document(data.buddyPairId).get()
+    if not pair_ref.exists:
+        raise HTTPException(status_code=404, detail="Buddy pair not found")
+    
+    pair = pair_ref.to_dict()
+    to_user_id = pair["userId2"] if pair["userId1"] == data.fromUserId else pair["userId1"]
+    
+    nudge_id = f"nudge_{int(datetime.utcnow().timestamp())}"
+    nudge_data = {
+        "nudgeId": nudge_id,
+        "buddyPairId": data.buddyPairId,
+        "fromUserId": data.fromUserId,
+        "toUserId": to_user_id,
+        "nudgeType": data.nudgeType,
+        "timestamp": datetime.utcnow().isoformat()
+    }
+    db_client.collection("buddyNudges").document(nudge_id).set(nudge_data)
+    return {"message": "Nudge sent successfully!", "data": nudge_data}
+
+@app.post("/api/buddy/toggle-anonymity")
+def toggle_anonymity(data: ToggleAnonymitySchema):
+    db_client = get_db()
+    pair_ref = db_client.collection("buddyPairs").document(data.buddyPairId).get()
+    if not pair_ref.exists:
+        raise HTTPException(status_code=404, detail="Buddy pair not found")
+    
+    db_client.collection("buddyPairs").document(data.buddyPairId).update({"isAnonymous": data.isAnonymous})
+    return {"message": f"Anonymity set to {data.isAnonymous}."}
+
+@app.post("/api/buddy/unpair")
+def unpair_buddy(data: BuddyUnpairSchema):
+    db_client = get_db()
+    pair_ref = db_client.collection("buddyPairs").document(data.buddyPairId).get()
+    if not pair_ref.exists:
+        raise HTTPException(status_code=404, detail="Buddy pair not found")
+    
+    db_client.collection("buddyPairs").document(data.buddyPairId).delete()
+    return {"message": "Buddy pair disconnected successfully."}
+
+# 11. MANAGER WELLNESS REPORT
+@app.get("/api/manager/team-report/{teamId}")
+def get_manager_team_report(teamId: str):
+    db_client = get_db()
+    
+    # Simulated query filtering members by teamId
+    # In a full app, we look up a 'users' collection filtering where 'teamId == teamId'
+    # We will simulate data based on the teamId parameter to return high-fidelity reports out-of-the-box
+    
+    # Static aggregated team results simulation
+    team_averages = {
+        "team_a": {
+            "avgFatigueScore": 4.2,
+            "riskLevel": "Moderate",
+            "sleepDebtPercentage": 35.0,
+            "moodDirection": "stable",
+            "highRiskAlert": "1 team member flagged with High fatigue risk this week"
+        },
+        "team_b": {
+            "avgFatigueScore": 7.8,
+            "riskLevel": "High",
+            "sleepDebtPercentage": 72.0,
+            "moodDirection": "declining",
+            "highRiskAlert": "4 team members flagged with Critical fatigue this week!"
+        }
+    }
+    
+    report = team_averages.get(teamId.lower(), {
+        "avgFatigueScore": 5.1,
+        "riskLevel": "Moderate",
+        "sleepDebtPercentage": 45.0,
+        "moodDirection": "stable",
+        "highRiskAlert": "No critical safety alerts this week"
+    })
+    
+    return {
+        "teamId": teamId,
+        "compiledAt": datetime.utcnow().isoformat(),
+        "reportData": report
+    }
+
+# 12. LEGACY PORTED AUTHENTICATION & SLEEP LOGS
+@app.post("/api/auth/register", status_code=201)
+def register(data: RegisterSchema):
+    db_client = get_db()
+    existing = db_client.collection("users").where("email", "==", data.email).get()
+    if existing:
+        raise HTTPException(status_code=400, detail="User with this email already exists")
+    
+    hashed_pw = hashlib.sha256(data.password.encode('utf-8')).hexdigest()
+    import uuid
+    user_id = f"user_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    
+    user_data = {
+        "id": user_id,
+        "email": data.email,
+        "password": hashed_pw,
+        "job_role": data.job_role,
+        "shift_start": data.shift_start,
+        "shift_end": data.shift_end,
+        "timezone": data.timezone,
+        "createdAt": datetime.utcnow().isoformat()
+    }
+    db_client.collection("users").document(user_id).set(user_data)
+    
+    user_copy = dict(user_data)
+    del user_copy["password"]
+    return {"message": "User registered successfully", "user": user_copy}
+
+@app.post("/api/auth/login")
+def login(data: LoginSchema):
+    db_client = get_db()
+    hashed_pw = hashlib.sha256(data.password.encode('utf-8')).hexdigest()
+    users_ref = db_client.collection("users").where("email", "==", data.email).get()
+    
+    user = None
+    for doc in users_ref:
+        u_data = doc.to_dict()
+        if u_data.get("password") == hashed_pw:
+            user = u_data
+            break
+            
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+        
+    user_copy = dict(user)
+    del user_copy["password"]
+    
+    return {
+        "message": "Login successful",
+        "token": user["id"],
+        "user": user_copy
+    }
+
+@app.get("/api/user/profile")
+def get_profile(user_id: str = Depends(get_current_user_id)):
+    db_client = get_db()
+    user_ref = db_client.collection("users").document(user_id).get()
+    if not user_ref.exists:
+        raise HTTPException(status_code=404, detail="User not found")
+    user_data = user_ref.to_dict()
+    if "password" in user_data:
+        del user_data["password"]
+    return user_data
+
+@app.post("/api/user/profile")
+def post_profile(data: ProfileUpdateSchema, user_id: str = Depends(get_current_user_id)):
+    db_client = get_db()
+    user_ref = db_client.collection("users").document(user_id).get()
+    if not user_ref.exists:
+        raise HTTPException(status_code=404, detail="User not found")
+        
+    update_data = {
+        "job_role": data.job_role,
+        "shift_start": data.shift_start,
+        "shift_end": data.shift_end,
+        "timezone": data.timezone
+    }
+    db_client.collection("users").document(user_id).update(update_data)
+    
+    updated_user = db_client.collection("users").document(user_id).get().to_dict()
+    if "password" in updated_user:
+        del updated_user["password"]
+    return updated_user
+
+@app.get("/api/sleep")
+def get_sleep_logs_endpoint(user_id: str = Depends(get_current_user_id)):
+    db_client = get_db()
+    logs_ref = db_client.collection("sleepLogs").where("userId", "==", user_id).get()
+    logs = [doc.to_dict() for doc in logs_ref]
+    return sorted(logs, key=lambda l: l.get("start_time", ""), reverse=True)
+
+@app.post("/api/sleep")
+def add_sleep_log_endpoint(data: SleepLogSchema, user_id: str = Depends(get_current_user_id)):
+    db_client = get_db()
+    log_id = f"sleep_log_{int(datetime.utcnow().timestamp())}"
+    
+    doc_data = {
+        "id": log_id,
+        "userId": user_id,
+        "start_time": data.start_time,
+        "end_time": data.end_time,
+        "duration": data.duration,
+        "rating": data.rating,
+        "caffeine_logged": data.caffeine_logged,
+        "light_exposure": data.light_exposure,
+        "createdAt": datetime.utcnow().isoformat()
+    }
+    db_client.collection("sleepLogs").document(log_id).set(doc_data)
+    
+    return {
+        "id": log_id,
+        "user_id": user_id,
+        "start_time": data.start_time,
+        "end_time": data.end_time,
+        "duration": data.duration,
+        "rating": data.rating,
+        "caffeine_logged": data.caffeine_logged,
+        "light_exposure": data.light_exposure
+    }
+
+@app.delete("/api/sleep/{log_id}")
+def delete_sleep_log_endpoint(log_id: str, user_id: str = Depends(get_current_user_id)):
+    db_client = get_db()
+    log_ref = db_client.collection("sleepLogs").document(log_id).get()
+    if not log_ref.exists:
+        raise HTTPException(status_code=404, detail="Sleep log not found")
+        
+    log_data = log_ref.to_dict()
+    if log_data.get("userId") != user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this log")
+        
+    db_client.collection("sleepLogs").document(log_id).delete()
+    return {"message": "Sleep log deleted successfully"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=5000)
